@@ -4,11 +4,16 @@ Researcher Finder – find top-cited researchers via OpenAlex.
     streamlit run researcher_finder.py
 """
 
+import os
 import re
 import time
 from typing import Optional
 from urllib.parse import parse_qs, urlparse
 
+from dotenv import load_dotenv
+load_dotenv()
+
+import anthropic
 import requests
 import pandas as pd
 import streamlit as st
@@ -34,19 +39,166 @@ _FREE_PROVIDERS = {
 # OpenAlex search — paper-first approach
 # ---------------------------------------------------------------------------
 
-def _fetch_top_papers(query: str, n: int = 50) -> list[dict]:
-    """Fetch the *n* most-cited papers matching *query*."""
+def _is_relevant_keyword(paper: dict, search_query: str) -> bool:
+    """Pass 1: keyword check for search terms in title/abstract."""
+    title = paper.get("title") or ""
+    abstract_inv = paper.get("abstract_inverted_index") or {}
+    abstract = " ".join(abstract_inv.keys()) if abstract_inv else ""
+    text = (title + " " + abstract).lower()
+    terms = search_query.lower().split()
+    # Use 4-char prefix matching to handle stemming (model/modeling/modelling)
+    matched = 0
+    for t in terms:
+        prefix = t[:4] if len(t) >= 4 else t
+        if prefix in text:
+            matched += 1
+    return matched >= max(1, len(terms) // 2)
+
+
+def _get_paper_abstract(paper: dict) -> str:
+    """Reconstruct abstract text from OpenAlex inverted index format."""
+    inv = paper.get("abstract_inverted_index") or {}
+    if not inv:
+        return ""
+    # Inverted index maps word -> list of positions; reconstruct in order
+    pairs = []
+    for word, positions in inv.items():
+        for pos in positions:
+            pairs.append((pos, word))
+    pairs.sort()
+    return " ".join(w for _, w in pairs)
+
+
+def _claude_review_papers(papers: list[dict], search_query: str) -> list[dict]:
+    """Pass 2: ask Claude to review papers that failed keyword matching.
+
+    Returns list of dicts with keys: title, relevant (bool), reason (str).
+    """
+    api_key = os.environ.get("ANTHROPIC_API_KEY", "")
+    if not api_key or not papers:
+        return [{"title": p.get("title", "?"), "relevant": False,
+                 "reason": "No API key"} for p in papers]
+
+    client = anthropic.Anthropic(api_key=api_key)
+
+    # Build a single batch prompt for efficiency
+    paper_descriptions = []
+    for i, p in enumerate(papers):
+        title = p.get("title") or "Untitled"
+        abstract = _get_paper_abstract(p)[:300]
+        paper_descriptions.append(
+            "Paper {}: \"{}\"\nAbstract: {}".format(i + 1, title, abstract or "N/A")
+        )
+
+    prompt = (
+        "I'm searching for academic papers about \"{search}\". "
+        "The following papers were returned by the search API but failed a simple keyword filter. "
+        "For each paper, determine if it is actually relevant to \"{search}\" "
+        "(it could be relevant through synonyms, subfields, or related methodology).\n\n"
+        "{papers}\n\n"
+        "For each paper, reply with EXACTLY this format on one line:\n"
+        "Paper N: YES/NO | one-sentence reason\n\n"
+        "Be generous — if the paper is plausibly related to \"{search}\", say YES."
+    ).format(search=search_query, papers="\n\n".join(paper_descriptions))
+
+    try:
+        resp = client.messages.create(
+            model="claude-haiku-4-5-20251001",
+            max_tokens=1024,
+            messages=[{"role": "user", "content": prompt}],
+        )
+        reply = resp.content[0].text
+    except Exception:
+        return [{"title": p.get("title", "?"), "relevant": False,
+                 "reason": "API error"} for p in papers]
+
+    # Parse Claude's responses
+    results = []
+    for i, p in enumerate(papers):
+        title = p.get("title") or "?"
+        pattern = r"Paper {}\s*:\s*(YES|NO)\s*\|\s*(.+)".format(i + 1)
+        match = re.search(pattern, reply, re.IGNORECASE)
+        if match:
+            relevant = match.group(1).upper() == "YES"
+            reason = match.group(2).strip()
+        else:
+            relevant = False
+            reason = "Could not parse response"
+        results.append({"title": title, "relevant": relevant, "reason": reason})
+
+    return results
+
+
+def _fetch_top_papers(query: str, n: int = 50) -> tuple:
+    """Fetch the *n* most-cited papers matching *query* with two-pass filtering.
+
+    Pass 1: Keyword matching (fast, local)
+    Pass 2: Claude review of rejected papers (smart, API call)
+
+    Returns (papers, debug_info).
+    """
+    phrase_query = '"{}"'.format(query)
+    params = {
+        "search": phrase_query,
+        "sort": "cited_by_count:desc",
+        "per_page": min(n, 200),
+    }
     resp = requests.get(
         OPENALEX_BASE + "/works",
-        params={
-            "search": query,
-            "sort": "cited_by_count:desc",
-            "per_page": min(n, 200),
-        },
+        params=params,
         timeout=30,
     )
     resp.raise_for_status()
-    return resp.json().get("results", [])
+    data = resp.json()
+    all_papers = data.get("results", [])
+
+    # Pass 1: keyword filter
+    kept_pass1 = []
+    rejected_pass1 = []
+    for p in all_papers:
+        if _is_relevant_keyword(p, query):
+            kept_pass1.append(p)
+        else:
+            rejected_pass1.append(p)
+
+    # Pass 2: Claude reviews the rejected papers
+    rescued = []
+    discarded = []
+    if rejected_pass1:
+        reviews = _claude_review_papers(rejected_pass1, query)
+        for p, review in zip(rejected_pass1, reviews):
+            if review["relevant"]:
+                rescued.append((p, review["reason"]))
+            else:
+                discarded.append((p.get("title", "?"), review["reason"]))
+
+    # Combine: Pass 1 kept + Pass 2 rescued
+    final_papers = kept_pass1 + [p for p, _ in rescued]
+
+    debug = {
+        "url": resp.url,
+        "total_results": data.get("meta", {}).get("count", "?"),
+        "returned": len(all_papers),
+        "kept_pass1": len(kept_pass1),
+        "rescued_pass2": len(rescued),
+        "discarded": len(discarded),
+        "first_3": [
+            "{} (cited: {})".format(
+                p.get("title", "?")[:90], p.get("cited_by_count", 0)
+            )
+            for p in final_papers[:3]
+        ],
+        "kept_titles": [p.get("title", "?") for p in kept_pass1[:5]],
+        "rescued_titles": [
+            "{} — {}".format(p.get("title", "?")[:70], reason)
+            for p, reason in rescued[:5]
+        ],
+        "discarded_titles": [
+            "{} — {}".format(title[:70], reason)
+            for title, reason in discarded[:5]
+        ],
+    }
+    return final_papers, debug
 
 
 def _extract_author_ids(papers: list[dict]) -> list[str]:
@@ -88,21 +240,18 @@ def _fetch_author_details(author_ids: list[str]) -> list[dict]:
     return results
 
 
-def search_researchers(query: str, top_n: int = 15) -> list[dict]:
+def search_researchers(query: str, top_n: int = 15) -> tuple:
     """Paper-first search: find the most-cited papers, then rank their authors.
 
-    1. Fetch top 50 most-cited papers matching *query*.
-    2. Extract unique author IDs from those papers.
-    3. Batch-fetch full author profiles from OpenAlex.
-    4. Sort by h-index (descending) and return the top *top_n*.
+    Returns (rows, debug_info).
     """
-    papers = _fetch_top_papers(query, n=50)
+    papers, debug = _fetch_top_papers(query, n=50)
     if not papers:
-        return []
+        return [], debug
 
     author_ids = _extract_author_ids(papers)
     if not author_ids:
-        return []
+        return [], debug
 
     authors_raw = _fetch_author_details(author_ids)
 
@@ -124,7 +273,7 @@ def search_researchers(query: str, top_n: int = 15) -> list[dict]:
         })
 
     rows.sort(key=lambda r: (r["h-index"], r["Citations"]), reverse=True)
-    return rows[:top_n]
+    return rows[:top_n], debug
 
 
 # ---------------------------------------------------------------------------
@@ -279,18 +428,31 @@ st.set_page_config(page_title="Researcher Finder", page_icon=":mag:", layout="wi
 st.title("Researcher Finder")
 st.caption("Powered by OpenAlex")
 
-query = st.text_input(
-    "Research field",
-    placeholder='e.g. "computational biology", "quantum computing"',
-)
+with st.form("search_form", clear_on_submit=False):
+    query = st.text_input(
+        "Research field",
+        placeholder='e.g. "computational biology", "quantum computing"',
+    )
+    submitted = st.form_submit_button("Search", type="primary")
 
-if st.button("Search", type="primary") and query:
+if submitted and query:
+    # Clear any previous results so nothing leaks between searches
+    st.session_state.pop("results_df", None)
+    st.session_state.pop("debug_info", None)
+
+    # Increment search counter
+    st.session_state["search_count"] = st.session_state.get("search_count", 0) + 1
+
     with st.spinner('Searching for "{}" \u2026'.format(query)):
         try:
-            rows = search_researchers(query)
+            rows, debug = search_researchers(query)
         except requests.RequestException as exc:
             st.error("API error: {}".format(exc))
             st.stop()
+
+    # Store debug info for display
+    st.session_state["debug_info"] = debug
+    st.session_state["debug_query"] = query
 
     if not rows:
         st.warning("No results found.")
@@ -312,8 +474,51 @@ if st.button("Search", type="primary") and query:
     df = pd.DataFrame(rows)
     # Drop internal column, reorder
     df = df[["Name", "Affiliation", "Citations", "h-index", "Email", "OpenAlex"]]
+    st.session_state["results_df"] = df
+
+# --- Debug panel ---
+if "debug_info" in st.session_state:
+    debug = st.session_state["debug_info"]
+    with st.expander(
+        "DEBUG: Search #{} for \"{}\"".format(
+            st.session_state.get("search_count", "?"),
+            st.session_state.get("debug_query", "?"),
+        ),
+        expanded=True,
+    ):
+        st.code(debug.get("url", "N/A"), language=None)
+        cols = st.columns(4)
+        cols[0].metric("OpenAlex total", debug.get("total_results", "?"))
+        cols[1].metric("Pass 1 kept", debug.get("kept_pass1", "?"))
+        cols[2].metric("Pass 2 rescued", debug.get("rescued_pass2", "?"))
+        cols[3].metric("Discarded", debug.get("discarded", "?"))
+
+        st.write("**First 3 papers used:**")
+        for i, title in enumerate(debug.get("first_3", []), 1):
+            st.write("{}. {}".format(i, title))
+
+        kept = debug.get("kept_titles", [])
+        if kept:
+            st.write("**Kept by keyword filter:**")
+            for title in kept:
+                st.write("- {} {}".format(chr(10003), (title or "?")[:90]))
+
+        rescued = debug.get("rescued_titles", [])
+        if rescued:
+            st.write("**Rescued by Claude:**")
+            for entry in rescued:
+                st.write("- {} {}".format(chr(8617), entry[:120]))
+
+        discarded_list = debug.get("discarded_titles", [])
+        if discarded_list:
+            st.write("**Discarded:**")
+            for entry in discarded_list:
+                st.write("- {} ~~{}~~".format(chr(10007), entry[:120]))
+
+# Display results (persists across reruns until next search clears them)
+if "results_df" in st.session_state:
     st.dataframe(
-        df,
+        st.session_state["results_df"],
         use_container_width=True,
         hide_index=True,
         column_config={
