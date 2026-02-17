@@ -277,7 +277,7 @@ def search_researchers(query: str, top_n: int = 15) -> tuple:
 
 
 # ---------------------------------------------------------------------------
-# Email finder — ORCID (primary) + DuckDuckGo (fallback)
+# Email finder — three sources tried in order
 # ---------------------------------------------------------------------------
 
 _session = requests.Session()
@@ -288,6 +288,9 @@ _session.headers.update({
     ),
 })
 _ORCID_HEADERS = {"Accept": "application/json"}
+
+# Cache institution domains so we only look them up once per affiliation
+_institution_domain_cache = {}  # type: dict[str, str]
 
 
 def _score_email(email: str, name: str) -> int:
@@ -323,8 +326,10 @@ def _best_candidate(candidates: list, name: str) -> Optional[str]:
     return best if score > 0 else None
 
 
+# --- Source 1: ORCID ---
+
 def _find_email_orcid(orcid_id: str, name: str) -> Optional[str]:
-    """Get researcher URLs from ORCID profile, scrape those pages for email."""
+    """Get researcher email from ORCID profile or linked pages."""
     try:
         r = requests.get(
             "https://pub.orcid.org/v3.0/{}/person".format(orcid_id),
@@ -371,20 +376,158 @@ def _find_email_orcid(orcid_id: str, name: str) -> Optional[str]:
     return _best_candidate(candidates, name)
 
 
-def _find_email_ddg(name: str, affiliation: str) -> Optional[str]:
-    """Fallback: search DuckDuckGo, scrape top results for an email."""
-    query = "{} {} email".format(name, affiliation)
+# --- Source 2: Institution faculty page ---
+
+def _get_institution_domain(affiliation: str) -> str:
+    """Look up an institution's email domain via OpenAlex + ROR."""
+    if not affiliation:
+        return ""
+    if affiliation in _institution_domain_cache:
+        return _institution_domain_cache[affiliation]
+
+    domain = ""
     try:
-        r = _session.get(
+        r = requests.get(
+            OPENALEX_BASE + "/institutions",
+            params={
+                "search": affiliation,
+                "per_page": 1,
+                "select": "id,display_name,ror",
+            },
+            timeout=10,
+        )
+        r.raise_for_status()
+        results = r.json().get("results", [])
+        if results:
+            ror_url = results[0].get("ror") or ""
+            if ror_url:
+                ror_id = ror_url.rsplit("/", 1)[-1]
+                r2 = requests.get(
+                    "https://api.ror.org/organizations/{}".format(ror_id),
+                    timeout=10,
+                )
+                if r2.status_code == 200:
+                    domains = r2.json().get("domains", [])
+                    if domains:
+                        domain = domains[0]
+    except requests.RequestException:
+        pass
+
+    _institution_domain_cache[affiliation] = domain
+    return domain
+
+
+def _find_email_institution(name: str, affiliation: str) -> Optional[str]:
+    """Search the researcher's institution website for their email."""
+    domain = _get_institution_domain(affiliation)
+    if not domain:
+        return None
+
+    # Try the institution's website search for this person
+    homepage = "https://www.{}".format(domain)
+    name_parts = [p.lower() for p in name.split() if len(p) > 2]
+    last_name = name_parts[-1] if name_parts else ""
+    if not last_name:
+        return None
+
+    # Strategy: search the institution website, find profile links, scrape for email
+    search_urls = [
+        "{}/search?q={}".format(homepage, requests.utils.quote(name)),
+        "{}/?s={}".format(homepage, requests.utils.quote(name)),
+    ]
+
+    for search_url in search_urls:
+        try:
+            r = _session.get(search_url, timeout=10, allow_redirects=True)
+            if r.status_code != 200:
+                continue
+
+            soup = BeautifulSoup(r.text, "lxml")
+
+            # Find links that mention the person's last name
+            profile_urls = []
+            for a in soup.select("a[href]"):
+                href = a.get("href", "")
+                text = a.get_text(strip=True).lower()
+                if last_name in text or last_name in href.lower():
+                    from urllib.parse import urljoin
+                    full_url = urljoin(search_url, href)
+                    if domain in full_url and full_url not in profile_urls:
+                        profile_urls.append(full_url)
+
+            # Scrape profile pages for emails at the institution domain
+            candidates = []
+            for purl in profile_urls[:3]:
+                try:
+                    r2 = _session.get(purl, timeout=10)
+                    for email in _extract_emails(r2.text):
+                        if domain in email.lower():
+                            candidates.append((email, _score_email(email, name)))
+                except requests.RequestException:
+                    continue
+
+            result = _best_candidate(candidates, name)
+            if result:
+                return result
+
+        except requests.RequestException:
+            continue
+
+    return None
+
+
+# --- Source 3: DuckDuckGo web search ---
+
+_ddg_blocked = False  # set True when DDG starts rate-limiting
+
+
+def _reset_ddg_block():
+    """Reset the DDG rate-limit flag for a new search."""
+    global _ddg_blocked
+    _ddg_blocked = False
+
+
+def _ddg_search(query: str) -> Optional[requests.Response]:
+    """Make a single DDG request with a fresh session to avoid cookie tracking."""
+    headers = {
+        "User-Agent": (
+            "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) "
+            "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36"
+        ),
+    }
+    try:
+        r = requests.get(
             "https://html.duckduckgo.com/html/",
             params={"q": query},
+            headers=headers,
             timeout=15,
         )
-        # DDG returns 202 when rate-limiting
         if r.status_code != 200:
             return None
+        return r
     except requests.RequestException:
         return None
+
+
+def _find_email_ddg(name: str, affiliation: str) -> tuple:
+    """Search DuckDuckGo for an email.
+
+    Returns (email_or_None, status) where status is one of:
+    'found', 'blocked', 'no_results', 'error', 'skipped'.
+    """
+    global _ddg_blocked
+    if _ddg_blocked:
+        return None, "skipped"
+
+    query = "{} {} email".format(name, affiliation)
+    r = _ddg_search(query)
+    if r is None:
+        # Wait and retry once before giving up
+        time.sleep(8)
+        r = _ddg_search(query)
+        if r is None:
+            _ddg_blocked = True
+            return None, "blocked"
 
     soup = BeautifulSoup(r.text, "lxml")
 
@@ -396,6 +539,9 @@ def _find_email_ddg(name: str, affiliation: str) -> Optional[str]:
             if real and "duckduckgo" not in real:
                 urls.append(real)
 
+    if not urls:
+        return None, "no_results"
+
     candidates = []
     for url in urls[:3]:
         try:
@@ -405,19 +551,42 @@ def _find_email_ddg(name: str, affiliation: str) -> Optional[str]:
         except requests.RequestException:
             continue
 
-    return _best_candidate(candidates, name)
+    result = _best_candidate(candidates, name)
+    return result, "found" if result else "no_results"
 
 
-def find_email(name: str, affiliation: str, orcid_id: str = "") -> Optional[str]:
-    """Find a researcher's email. Try ORCID first, fall back to DuckDuckGo."""
-    # 1. Try ORCID (reliable, no rate limits)
+# --- Main dispatcher ---
+
+def find_email(name: str, affiliation: str, orcid_id: str = "") -> tuple:
+    """Find a researcher's email, trying three sources in order.
+
+    Returns (email_or_empty, source_label, debug_dict).
+    """
+    debug = {"orcid": "skipped", "institution": "skipped", "ddg": "skipped"}
+
+    # Source 1: ORCID
     if orcid_id:
         result = _find_email_orcid(orcid_id, name)
+        debug["orcid"] = "found" if result else "no email"
         if result:
-            return result
+            return result, "ORCID", debug
+    else:
+        debug["orcid"] = "no ID"
 
-    # 2. Fall back to DuckDuckGo (may be rate-limited)
-    return _find_email_ddg(name, affiliation)
+    # Source 2: Institution faculty page
+    result = _find_email_institution(name, affiliation)
+    debug["institution"] = "found" if result else "no email"
+    if result:
+        return result, "Institution", debug
+
+    # Source 3: DuckDuckGo (with delay to avoid rate-limiting)
+    time.sleep(4)
+    result, ddg_status = _find_email_ddg(name, affiliation)
+    debug["ddg"] = ddg_status
+    if result:
+        return result, "Web search", debug
+
+    return "", "Not found", debug
 
 
 # ---------------------------------------------------------------------------
@@ -439,6 +608,7 @@ if submitted and query:
     # Clear any previous results so nothing leaks between searches
     st.session_state.pop("results_df", None)
     st.session_state.pop("debug_info", None)
+    st.session_state.pop("email_debug", None)
 
     # Increment search counter
     st.session_state["search_count"] = st.session_state.get("search_count", 0) + 1
@@ -458,23 +628,34 @@ if submitted and query:
         st.warning("No results found.")
         st.stop()
 
+    # Reset DDG block flag for each new search
+    _reset_ddg_block()
+
     # --- Look up emails one-by-one with a progress bar ---
     progress = st.progress(0, text="Finding emails \u2026")
+    email_debug_rows = []
     for i, row in enumerate(rows):
         progress.progress(
             (i + 1) / len(rows),
             text="Finding email for {} ({}/{}) \u2026".format(row["Name"], i + 1, len(rows)),
         )
-        email = find_email(row["Name"], row["Affiliation"], row.get("_orcid", ""))
-        row["Email"] = email or ""
-        if i < len(rows) - 1:
-            time.sleep(1)
+        email, source, edebug = find_email(row["Name"], row["Affiliation"], row.get("_orcid", ""))
+        row["Email"] = email
+        row["Source"] = source
+        email_debug_rows.append({
+            "Name": row["Name"],
+            "ORCID": edebug.get("orcid", "?"),
+            "Institution": edebug.get("institution", "?"),
+            "DDG": edebug.get("ddg", "?"),
+            "Result": source,
+        })
     progress.empty()
 
     df = pd.DataFrame(rows)
     # Drop internal column, reorder
-    df = df[["Name", "Affiliation", "Citations", "h-index", "Email", "OpenAlex"]]
+    df = df[["Name", "Affiliation", "Citations", "h-index", "Email", "Source", "OpenAlex"]]
     st.session_state["results_df"] = df
+    st.session_state["email_debug"] = email_debug_rows
 
 # --- Debug panel ---
 if "debug_info" in st.session_state:
@@ -514,6 +695,15 @@ if "debug_info" in st.session_state:
             st.write("**Discarded:**")
             for entry in discarded_list:
                 st.write("- {} ~~{}~~".format(chr(10007), entry[:120]))
+
+# --- Email source debug table ---
+if "email_debug" in st.session_state:
+    with st.expander("Email source details", expanded=False):
+        st.dataframe(
+            pd.DataFrame(st.session_state["email_debug"]),
+            use_container_width=True,
+            hide_index=True,
+        )
 
 # Display results (persists across reruns until next search clears them)
 if "results_df" in st.session_state:
