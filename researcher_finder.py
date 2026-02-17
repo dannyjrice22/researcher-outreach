@@ -14,7 +14,7 @@ import pandas as pd
 import streamlit as st
 from bs4 import BeautifulSoup
 
-OPENALEX_API = "https://api.openalex.org/authors"
+OPENALEX_BASE = "https://api.openalex.org"
 
 # Domains that appear in page source but are never real contact emails
 _JUNK_DOMAINS = {
@@ -31,38 +31,100 @@ _FREE_PROVIDERS = {
 
 
 # ---------------------------------------------------------------------------
-# OpenAlex search
+# OpenAlex search — paper-first approach
 # ---------------------------------------------------------------------------
 
-def search_researchers(query: str) -> list[dict]:
-    """Search OpenAlex for authors, sorted by citations descending. Return top 10."""
+def _fetch_top_papers(query: str, n: int = 50) -> list[dict]:
+    """Fetch the *n* most-cited papers matching *query*."""
     resp = requests.get(
-        OPENALEX_API,
+        OPENALEX_BASE + "/works",
         params={
             "search": query,
-            "filter": "has_orcid:true",
             "sort": "cited_by_count:desc",
-            "per_page": 10,
+            "per_page": min(n, 200),
         },
         timeout=30,
     )
     resp.raise_for_status()
+    return resp.json().get("results", [])
+
+
+def _extract_author_ids(papers: list[dict]) -> list[str]:
+    """Collect unique OpenAlex author IDs from a list of papers.
+
+    Returns short IDs (e.g. "A5062003303") ordered by the number of
+    top-cited papers each author appears on (most appearances first).
+    """
+    from collections import Counter
+    counts = Counter()  # type: Counter[str]
+    for paper in papers:
+        for authorship in paper.get("authorships", []):
+            author = authorship.get("author") or {}
+            full_id = author.get("id") or ""
+            if full_id:
+                short = full_id.rsplit("/", 1)[-1]  # "A5062003303"
+                counts[short] += 1
+    return [aid for aid, _ in counts.most_common()]
+
+
+def _fetch_author_details(author_ids: list[str]) -> list[dict]:
+    """Batch-fetch author profiles from OpenAlex (up to 50 per request)."""
     results = []
-    for author in resp.json().get("results", []):
+    # OpenAlex supports pipe-separated IDs in a filter, max ~50 per call
+    for start in range(0, len(author_ids), 50):
+        batch = author_ids[start : start + 50]
+        id_filter = "|".join(batch)
+        resp = requests.get(
+            OPENALEX_BASE + "/authors",
+            params={
+                "filter": "ids.openalex:" + id_filter,
+                "select": "id,display_name,orcid,cited_by_count,summary_stats,last_known_institutions",
+                "per_page": 50,
+            },
+            timeout=30,
+        )
+        resp.raise_for_status()
+        results.extend(resp.json().get("results", []))
+    return results
+
+
+def search_researchers(query: str, top_n: int = 15) -> list[dict]:
+    """Paper-first search: find the most-cited papers, then rank their authors.
+
+    1. Fetch top 50 most-cited papers matching *query*.
+    2. Extract unique author IDs from those papers.
+    3. Batch-fetch full author profiles from OpenAlex.
+    4. Sort by h-index (descending) and return the top *top_n*.
+    """
+    papers = _fetch_top_papers(query, n=50)
+    if not papers:
+        return []
+
+    author_ids = _extract_author_ids(papers)
+    if not author_ids:
+        return []
+
+    authors_raw = _fetch_author_details(author_ids)
+
+    # Build result rows, sorted by h-index then citation count
+    rows = []
+    for author in authors_raw:
         institutions = author.get("last_known_institutions") or []
         affiliation = institutions[0]["display_name"] if institutions else ""
-        # Extract bare ORCID id (e.g. "0000-0003-1512-6805")
         orcid_url = author.get("orcid") or ""
         orcid_id = orcid_url.replace("https://orcid.org/", "") if orcid_url else ""
-        results.append({
+        h_index = author.get("summary_stats", {}).get("h_index") or 0
+        rows.append({
             "Name": author.get("display_name", ""),
             "Affiliation": affiliation,
             "Citations": author.get("cited_by_count", 0),
-            "h-index": author.get("summary_stats", {}).get("h_index", ""),
+            "h-index": h_index,
             "OpenAlex": author.get("id", ""),
             "_orcid": orcid_id,
         })
-    return results
+
+    rows.sort(key=lambda r: (r["h-index"], r["Citations"]), reverse=True)
+    return rows[:top_n]
 
 
 # ---------------------------------------------------------------------------
