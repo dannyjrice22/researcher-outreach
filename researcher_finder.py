@@ -675,49 +675,48 @@ st.markdown("""
 <style>
 /* Pale green background */
 .stApp { background-color: #e8f5e9; }
-/* Top header bar - pale yellow with dark green border */
+/* Top header bar - white */
 header[data-testid="stHeader"] {
-    background-color: #fff9c4 !important;
-    border-bottom: 1px solid #2e7d32 !important;
+    background-color: #ffffff !important;
 }
-/* Light blue buttons */
+/* Dark green buttons */
 .stButton > button {
-    background-color: #90caf9 !important;
-    color: #1a1a1a !important;
-    border: 1px solid #2e7d32 !important;
+    background-color: #2e7d32 !important;
+    color: #ffffff !important;
+    border: none !important;
 }
 .stButton > button:hover {
-    background-color: #64b5f6 !important;
+    background-color: #1b5e20 !important;
 }
 .stFormSubmitButton > button {
-    background-color: #90caf9 !important;
-    color: #1a1a1a !important;
-    border: 1px solid #2e7d32 !important;
+    background-color: #2e7d32 !important;
+    color: #ffffff !important;
+    border: none !important;
 }
 .stFormSubmitButton > button:hover {
-    background-color: #64b5f6 !important;
+    background-color: #1b5e20 !important;
 }
-/* Search bar - pale yellow with dark green border */
+/* Input fields - white with dark green text */
 .stTextInput input {
-    background-color: #fff9c4 !important;
-    border: 1px solid #2e7d32 !important;
+    background-color: #ffffff !important;
+    color: #2e7d32 !important;
 }
 .stNumberInput input {
-    background-color: #fff9c4 !important;
-    border: 1px solid #2e7d32 !important;
+    background-color: #ffffff !important;
+    color: #2e7d32 !important;
 }
-/* Checkboxes - light blue accent */
+/* Checkboxes - dark green accent */
 .stCheckbox span[data-testid="stCheckboxLabel"]::before {
-    border-color: #90caf9 !important;
+    border-color: #2e7d32 !important;
 }
 .stCheckbox input:checked + span[data-testid="stCheckboxLabel"]::before {
-    background-color: #90caf9 !important;
-    border-color: #90caf9 !important;
+    background-color: #2e7d32 !important;
+    border-color: #2e7d32 !important;
 }
-/* Generated email text areas - pale yellow with dark green border */
+/* Generated email text areas - white with dark green text */
 .stTextArea textarea {
-    background-color: #fff9c4 !important;
-    border: 1px solid #2e7d32 !important;
+    background-color: #ffffff !important;
+    color: #2e7d32 !important;
 }
 /* Table grid lines */
 div[data-testid="stHorizontalBlock"] {
@@ -729,6 +728,11 @@ div[data-testid="column"] {
 }
 div[data-testid="column"]:last-child {
     border-right: none;
+}
+/* Title - dark green and centered */
+h1 {
+    color: #2e7d32 !important;
+    text-align: center !important;
 }
 /* Metric cards */
 .metric-card {
@@ -764,7 +768,6 @@ div[data-testid="column"]:last-child {
 """, unsafe_allow_html=True)
 
 st.title("Tuva Outreach Assistant")
-st.caption("Powered by OpenAlex")
 
 with st.sidebar:
     show_debug = st.checkbox("Show technical details", value=False)
@@ -795,6 +798,7 @@ with tab_search:
                      "generated_emails", "recent_papers_cache"]:
             st.session_state.pop(key, None)
         # Clear old selection keys
+        st.session_state["selected_set"] = set()
         for key in list(st.session_state.keys()):
             if key.startswith("sel_"):
                 del st.session_state[key]
@@ -896,40 +900,38 @@ with tab_search:
         papers_cache = st.session_state.get("recent_papers_cache", {})
         search_field = st.session_state.get("debug_query", "research")
 
-        # Pre-scan selection state
-        selected_indices = []
-        for i, row in enumerate(rows):
-            if row.get("Email") and st.session_state.get("sel_{}".format(i), False):
-                selected_indices.append(i)
+        # Initialise selection tracking set (indices of selected rows)
+        if "selected_set" not in st.session_state:
+            st.session_state["selected_set"] = set()
+
+        def _on_checkbox_change(idx):
+            """Sync a manual checkbox toggle into the tracking set."""
+            if st.session_state.get("sel_{}".format(idx)):
+                st.session_state["selected_set"].add(idx)
+            else:
+                st.session_state["selected_set"].discard(idx)
+
+        def _select_all():
+            for j, r in enumerate(st.session_state.get("results_rows", [])):
+                if r.get("Email"):
+                    st.session_state["selected_set"].add(j)
+                    st.session_state["sel_{}".format(j)] = True
+
+        def _deselect_all():
+            st.session_state["selected_set"] = set()
+            for j in range(len(st.session_state.get("results_rows", []))):
+                st.session_state["sel_{}".format(j)] = False
+
+        sel = st.session_state["selected_set"]
+        selected_indices = [i for i in range(len(rows)) if i in sel and rows[i].get("Email")]
         n_selected = len(selected_indices)
 
-        # Spacing between search bar and toolbar
+        # Spacing between search bar and table
         st.markdown("")
         st.markdown("")
-
-        # Toolbar: Generate (left), count (center), Select/Deselect (right)
-        tool_cols = st.columns([2, 3, 1, 1])
-        generate_clicked = tool_cols[0].button(
-            "Generate emails ({})".format(n_selected),
-            type="primary",
-            disabled=n_selected == 0,
-            use_container_width=True,
-        )
-        tool_cols[1].caption("{} of {} selected".format(n_selected, len(rows)))
-        if tool_cols[2].button("Select all", key="sa_t1"):
-            for i, row in enumerate(rows):
-                if row.get("Email"):
-                    st.session_state["sel_{}".format(i)] = True
-            st.rerun()
-        if tool_cols[3].button("Deselect all", key="da_t1"):
-            for i in range(len(rows)):
-                st.session_state["sel_{}".format(i)] = False
-            st.rerun()
 
         # Placeholder for progress bar (above table)
         progress_slot = st.empty()
-
-        st.markdown("")
 
         # --- Table header ---
         hdr = st.columns([0.3, 2.5, 2.5, 0.8, 1, 3])
@@ -946,8 +948,9 @@ with tab_search:
             has_email = bool(email_val)
             c_sel, c_name, c_inst, c_h, c_cit, c_email = st.columns([0.3, 2.5, 2.5, 0.8, 1, 3])
             c_sel.checkbox(
-                "sel", value=False, key="sel_{}".format(i),
+                "sel", value=i in sel and has_email, key="sel_{}".format(i),
                 disabled=not has_email, label_visibility="collapsed",
+                on_change=_on_checkbox_change, args=(i,),
             )
             c_name.write(row["Name"])
             affiliation = row.get("Affiliation", "")
@@ -958,6 +961,26 @@ with tab_search:
                 c_email.write(email_val)
             else:
                 c_email.write("Not found")
+
+        # --- Toolbar below table ---
+        st.markdown("")
+        toolbar = st.container()
+        toolbar.markdown(
+            '<style>div[data-testid="stVerticalBlock"]:has(> div.toolbar-marker) '
+            'div[data-testid="stHorizontalBlock"] { border-bottom: none !important; }</style>'
+            '<div class="toolbar-marker"></div>',
+            unsafe_allow_html=True,
+        )
+        tool_cols = toolbar.columns([2, 3, 1, 1])
+        generate_clicked = tool_cols[0].button(
+            "Generate emails ({})".format(n_selected),
+            type="primary",
+            disabled=n_selected == 0,
+            use_container_width=True,
+        )
+        tool_cols[1].caption("{} of {} selected".format(n_selected, len(rows)))
+        tool_cols[2].button("Select all", key="sa_t1", on_click=_select_all)
+        tool_cols[3].button("Deselect all", key="da_t1", on_click=_deselect_all)
 
         # --- Bulk generate for selected (progress bar at top of table) ---
         if generate_clicked:
@@ -1068,15 +1091,16 @@ with tab_metrics:
             '<div class="metric-card">'
             '<div class="metric-number">{}</div>'
             '<div class="metric-label">Emails Generated</div>'
+            '<div class="metric-subtitle">Will not be tracked in live version</div>'
             '</div>'.format(total_generated),
             unsafe_allow_html=True,
         )
-        if field_counts:
-            with st.expander("Breakdown by field"):
+        with st.expander("Breakdown by field"):
+            if field_counts:
                 for field, count in sorted(field_counts.items(), key=lambda x: x[1], reverse=True):
                     st.write("{}: **{}**".format(field, count))
-        else:
-            st.caption("No emails generated yet")
+            else:
+                st.caption("No emails generated yet")
 
     # Card 2: Emails Sent (placeholder)
     with m2:
