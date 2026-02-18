@@ -6,9 +6,8 @@ Researcher Finder – find top-cited researchers via OpenAlex.
 
 import os
 import re
-import time
 from typing import Optional
-from urllib.parse import parse_qs, urlparse
+from urllib.parse import urljoin
 
 from dotenv import load_dotenv
 load_dotenv()
@@ -450,7 +449,6 @@ def _find_email_institution(name: str, affiliation: str) -> Optional[str]:
                 href = a.get("href", "")
                 text = a.get_text(strip=True).lower()
                 if last_name in text or last_name in href.lower():
-                    from urllib.parse import urljoin
                     full_url = urljoin(search_url, href)
                     if domain in full_url and full_url not in profile_urls:
                         profile_urls.append(full_url)
@@ -476,83 +474,40 @@ def _find_email_institution(name: str, affiliation: str) -> Optional[str]:
     return None
 
 
-# --- Source 3: DuckDuckGo web search ---
+# --- Source 3: Email pattern construction ---
 
-_ddg_blocked = False  # set True when DDG starts rate-limiting
+def _suggest_email_patterns(name: str, affiliation: str) -> list:
+    """Construct likely email patterns from the researcher's name and institution domain.
 
-
-def _reset_ddg_block():
-    """Reset the DDG rate-limit flag for a new search."""
-    global _ddg_blocked
-    _ddg_blocked = False
-
-
-def _ddg_search(query: str) -> Optional[requests.Response]:
-    """Make a single DDG request with a fresh session to avoid cookie tracking."""
-    headers = {
-        "User-Agent": (
-            "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) "
-            "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36"
-        ),
-    }
-    try:
-        r = requests.get(
-            "https://html.duckduckgo.com/html/",
-            params={"q": query},
-            headers=headers,
-            timeout=15,
-        )
-        if r.status_code != 200:
-            return None
-        return r
-    except requests.RequestException:
-        return None
-
-
-def _find_email_ddg(name: str, affiliation: str) -> tuple:
-    """Search DuckDuckGo for an email.
-
-    Returns (email_or_None, status) where status is one of:
-    'found', 'blocked', 'no_results', 'error', 'skipped'.
+    Returns a list of suggested email addresses (unverified), or empty list
+    if the domain can't be determined.
     """
-    global _ddg_blocked
-    if _ddg_blocked:
-        return None, "skipped"
+    domain = _get_institution_domain(affiliation)
+    if not domain:
+        return []
 
-    query = "{} {} email".format(name, affiliation)
-    r = _ddg_search(query)
-    if r is None:
-        # Wait and retry once before giving up
-        time.sleep(8)
-        r = _ddg_search(query)
-        if r is None:
-            _ddg_blocked = True
-            return None, "blocked"
+    parts = name.strip().split()
+    if len(parts) < 2:
+        return []
 
-    soup = BeautifulSoup(r.text, "lxml")
+    first = parts[0].lower()
+    last = parts[-1].lower()
+    first_initial = first[0] if first else ""
 
-    urls = []
-    for a in soup.select("a.result__a"):
-        href = a.get("href", "")
-        if "uddg=" in href:
-            real = parse_qs(urlparse(href).query).get("uddg", [""])[0]
-            if real and "duckduckgo" not in real:
-                urls.append(real)
+    # Remove non-alpha characters (hyphens, apostrophes, etc.)
+    first_clean = re.sub(r"[^a-z]", "", first)
+    last_clean = re.sub(r"[^a-z]", "", last)
+    initial_clean = first_clean[0] if first_clean else ""
 
-    if not urls:
-        return None, "no_results"
+    if not first_clean or not last_clean:
+        return []
 
-    candidates = []
-    for url in urls[:3]:
-        try:
-            r2 = _session.get(url, timeout=10)
-            for email in _extract_emails(r2.text):
-                candidates.append((email, _score_email(email, name)))
-        except requests.RequestException:
-            continue
-
-    result = _best_candidate(candidates, name)
-    return result, "found" if result else "no_results"
+    patterns = [
+        "{}.{}@{}".format(first_clean, last_clean, domain),
+        "{}{}@{}".format(initial_clean, last_clean, domain),
+        "{}_{}@{}".format(first_clean, last_clean, domain),
+    ]
+    return patterns
 
 
 # --- Main dispatcher ---
@@ -562,7 +517,7 @@ def find_email(name: str, affiliation: str, orcid_id: str = "") -> tuple:
 
     Returns (email_or_empty, source_label, debug_dict).
     """
-    debug = {"orcid": "skipped", "institution": "skipped", "ddg": "skipped"}
+    debug = {"orcid": "skipped", "institution": "skipped", "pattern": "skipped"}
 
     # Source 1: ORCID
     if orcid_id:
@@ -579,12 +534,14 @@ def find_email(name: str, affiliation: str, orcid_id: str = "") -> tuple:
     if result:
         return result, "Institution", debug
 
-    # Source 3: DuckDuckGo (with delay to avoid rate-limiting)
-    time.sleep(4)
-    result, ddg_status = _find_email_ddg(name, affiliation)
-    debug["ddg"] = ddg_status
-    if result:
-        return result, "Web search", debug
+    # Source 3: Email pattern construction (unverified suggestions)
+    suggestions = _suggest_email_patterns(name, affiliation)
+    if suggestions:
+        debug["pattern"] = "{} suggestions".format(len(suggestions))
+        # Return comma-separated suggestions
+        return ", ".join(suggestions), "Suggested (unverified)", debug
+    else:
+        debug["pattern"] = "no domain"
 
     return "", "Not found", debug
 
@@ -628,9 +585,6 @@ if submitted and query:
         st.warning("No results found.")
         st.stop()
 
-    # Reset DDG block flag for each new search
-    _reset_ddg_block()
-
     # --- Look up emails one-by-one with a progress bar ---
     progress = st.progress(0, text="Finding emails \u2026")
     email_debug_rows = []
@@ -646,7 +600,7 @@ if submitted and query:
             "Name": row["Name"],
             "ORCID": edebug.get("orcid", "?"),
             "Institution": edebug.get("institution", "?"),
-            "DDG": edebug.get("ddg", "?"),
+            "Pattern": edebug.get("pattern", "?"),
             "Result": source,
         })
     progress.empty()
