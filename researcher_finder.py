@@ -17,6 +17,8 @@ import requests
 import pandas as pd
 import streamlit as st
 from bs4 import BeautifulSoup
+from selenium import webdriver
+from selenium.webdriver.chrome.options import Options as ChromeOptions
 
 OPENALEX_BASE = "https://api.openalex.org"
 
@@ -288,6 +290,42 @@ _session.headers.update({
 })
 _ORCID_HEADERS = {"Accept": "application/json"}
 
+# Lazy-initialized headless Chrome for JS-rendered pages
+_browser = None  # type: Optional[webdriver.Chrome]
+
+
+def _get_browser() -> webdriver.Chrome:
+    """Return a shared headless Chrome instance, creating it on first use."""
+    global _browser
+    if _browser is None:
+        opts = ChromeOptions()
+        opts.add_argument("--headless=new")
+        opts.add_argument("--no-sandbox")
+        opts.add_argument("--disable-dev-shm-usage")
+        opts.add_argument("--disable-blink-features=AutomationControlled")
+        opts.add_experimental_option("excludeSwitches", ["enable-automation"])
+        opts.add_experimental_option("useAutomationExtension", False)
+        _browser = webdriver.Chrome(options=opts)
+        _browser.execute_cdp_cmd(
+            "Page.addScriptToEvaluateOnNewDocument",
+            {"source": 'Object.defineProperty(navigator, "webdriver", {get: () => undefined})'},
+        )
+        _browser.set_page_load_timeout(15)
+    return _browser
+
+
+def _browser_get(url: str, wait: float = 3.0) -> str:
+    """Load a URL in headless Chrome and return the rendered page source."""
+    try:
+        driver = _get_browser()
+        driver.get(url)
+        import time
+        time.sleep(wait)
+        return driver.page_source
+    except Exception:
+        return ""
+
+
 # Cache institution domains so we only look them up once per affiliation
 _institution_domain_cache = {}  # type: dict[str, str]
 
@@ -417,7 +455,10 @@ def _get_institution_domain(affiliation: str) -> str:
 
 
 def _find_email_institution(name: str, affiliation: str) -> Optional[str]:
-    """Search the researcher's institution website for their email."""
+    """Search the researcher's institution website for their email.
+
+    Uses Selenium (headless Chrome) to render JavaScript-heavy pages.
+    """
     domain = _get_institution_domain(affiliation)
     if not domain:
         return None
@@ -437,11 +478,12 @@ def _find_email_institution(name: str, affiliation: str) -> Optional[str]:
 
     for search_url in search_urls:
         try:
-            r = _session.get(search_url, timeout=10, allow_redirects=True)
-            if r.status_code != 200:
+            # Use Selenium to render the search page (handles JS-rendered results)
+            html = _browser_get(search_url, wait=3.0)
+            if not html:
                 continue
 
-            soup = BeautifulSoup(r.text, "lxml")
+            soup = BeautifulSoup(html, "lxml")
 
             # Find links that mention the person's last name
             profile_urls = []
@@ -453,22 +495,21 @@ def _find_email_institution(name: str, affiliation: str) -> Optional[str]:
                     if domain in full_url and full_url not in profile_urls:
                         profile_urls.append(full_url)
 
-            # Scrape profile pages for emails at the institution domain
+            # Scrape profile pages with Selenium (renders JS-hidden emails)
             candidates = []
             for purl in profile_urls[:3]:
-                try:
-                    r2 = _session.get(purl, timeout=10)
-                    for email in _extract_emails(r2.text):
-                        if domain in email.lower():
-                            candidates.append((email, _score_email(email, name)))
-                except requests.RequestException:
+                page_html = _browser_get(purl, wait=3.0)
+                if not page_html:
                     continue
+                for email in _extract_emails(page_html):
+                    if domain in email.lower():
+                        candidates.append((email, _score_email(email, name)))
 
             result = _best_candidate(candidates, name)
             if result:
                 return result
 
-        except requests.RequestException:
+        except Exception:
             continue
 
     return None
