@@ -802,7 +802,7 @@ with tab_search:
             "Number of researchers to return",
             min_value=1,
             max_value=50,
-            value=15,
+            value=5,
             step=5,
         )
         submitted = st.form_submit_button("Search", type="primary")
