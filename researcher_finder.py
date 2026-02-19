@@ -668,19 +668,34 @@ def _generate_outreach_email(
 # Streamlit UI
 # ---------------------------------------------------------------------------
 
-st.set_page_config(page_title="Tuva Outreach Assistant", page_icon=":mag:", layout="wide")
+st.set_page_config(
+    page_title="Tuva Outreach Assistant",
+    page_icon=":mag:",
+    layout="wide",
+    initial_sidebar_state="collapsed",
+)
 
 # --- Custom styling ---
 st.markdown("""
 <style>
-/* Pale green background */
+/* Force light theme colors */
 .stApp { background-color: #e8f5e9; }
+.stApp, .stApp * { color-scheme: light !important; }
+.stApp p, .stApp span, .stApp label, .stApp div, .stApp li {
+    color: #1a1a1a !important;
+}
+.stApp .stMarkdown, .stApp .stCaption, .stApp .stInfo p {
+    color: #1a1a1a !important;
+}
+.stTabs [data-baseweb="tab"] {
+    color: #1a1a1a !important;
+}
 /* Top header bar - white */
 header[data-testid="stHeader"] {
     background-color: #ffffff !important;
 }
 /* Dark green buttons */
-.stButton > button {
+.stButton > button, .stButton > button span, .stButton > button p {
     background-color: #2e7d32 !important;
     color: #ffffff !important;
     border: none !important;
@@ -688,7 +703,7 @@ header[data-testid="stHeader"] {
 .stButton > button:hover {
     background-color: #1b5e20 !important;
 }
-.stFormSubmitButton > button {
+.stFormSubmitButton > button, .stFormSubmitButton > button span, .stFormSubmitButton > button p {
     background-color: #2e7d32 !important;
     color: #ffffff !important;
     border: none !important;
@@ -714,7 +729,7 @@ header[data-testid="stHeader"] {
     border-color: #2e7d32 !important;
 }
 /* Generated email text areas - white with dark green text */
-.stTextArea textarea {
+.stTextArea textarea, .stTextArea textarea * {
     background-color: #ffffff !important;
     color: #2e7d32 !important;
 }
@@ -751,12 +766,12 @@ h1 {
 }
 .metric-card .metric-label {
     font-size: 0.9rem;
-    color: #555;
+    color: #555 !important;
     margin-top: 4px;
 }
 .metric-card .metric-subtitle {
     font-size: 0.7rem;
-    color: #999;
+    color: #999 !important;
     margin-top: 4px;
     font-style: italic;
 }
